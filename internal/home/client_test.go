@@ -3,12 +3,16 @@ package home
 import (
 	"bufio"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/json"
+	"crypto/x509/pkix"
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/url"
@@ -19,14 +23,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
-	"github.com/router-for-me/CLIProxyAPI/v7/internal/config"
-	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginstore"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginstore"
 )
 
 func TestAuthDispatchRequestIncludesCount(t *testing.T) {
-	req := newAuthDispatchRequest("gpt-5.4", "session-1", http.Header{"Authorization": {"Bearer test"}}, 2, "", nil, "")
+	req := newAuthDispatchRequest("gpt-5.4", "session-1", "", http.Header{"Authorization": {"Bearer test"}}, 2, "", nil, "")
 
 	raw, err := json.Marshal(&req)
 	if err != nil {
@@ -49,7 +54,7 @@ func TestAuthDispatchRequestIncludesCount(t *testing.T) {
 }
 
 func TestAuthDispatchRequestDefaultsCountToOne(t *testing.T) {
-	req := newAuthDispatchRequest("gpt-5.4", "", nil, 0, "", nil, "")
+	req := newAuthDispatchRequest("gpt-5.4", "", "", nil, 0, "", nil, "")
 
 	if req.Count != 1 {
 		t.Fatalf("count = %d, want 1", req.Count)
@@ -59,8 +64,36 @@ func TestAuthDispatchRequestDefaultsCountToOne(t *testing.T) {
 	}
 }
 
+func TestAuthDispatchRequestAdvertisesExecutorPlugins(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		plugins map[string][]string
+		want    string
+	}{
+		{name: "absent"},
+		{name: "supported-with-no-plugins", plugins: map[string][]string{}, want: `{}`},
+		{name: "ready", plugins: map[string][]string{"demo": {"antigravity"}}, want: `{"demo":["antigravity"]}`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			req := newAuthDispatchRequest("model", "", "", nil, 1, "", nil, "")
+			req.ExecutorPlugins = tt.plugins
+			raw, errMarshal := json.Marshal(req)
+			if errMarshal != nil {
+				t.Fatal(errMarshal)
+			}
+			var payload map[string]json.RawMessage
+			if errUnmarshal := json.Unmarshal(raw, &payload); errUnmarshal != nil {
+				t.Fatal(errUnmarshal)
+			}
+			if got := string(payload["executor_plugins"]); got != tt.want {
+				t.Errorf("executor_plugins = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestAuthDispatchRequestIncludesCredentialPolicy(t *testing.T) {
-	req := newAuthDispatchRequest("gpt-5.4", "", nil, 1, "codex_alpha_search_v1", nil, "")
+	req := newAuthDispatchRequest("gpt-5.4", "", "", nil, 1, "codex_alpha_search_v1", nil, "")
 	raw, errMarshal := json.Marshal(&req)
 	if errMarshal != nil {
 		t.Fatalf("marshal auth dispatch request: %v", errMarshal)
@@ -76,7 +109,7 @@ func TestAuthDispatchRequestIncludesCredentialPolicy(t *testing.T) {
 
 func TestAuthDispatchRequestIncludesExcludedAuthIDs(t *testing.T) {
 	excludedAuthIDs := []string{"auth-a", "auth-b"}
-	req := newAuthDispatchRequest("gpt-5.4", "", nil, 2, "", &excludedAuthIDs, "")
+	req := newAuthDispatchRequest("gpt-5.4", "", "", nil, 2, "", &excludedAuthIDs, "")
 	if req.Count != 1 {
 		t.Fatalf("new retry-contract count = %d, want 1 for legacy Home compatibility", req.Count)
 	}
@@ -96,7 +129,7 @@ func TestAuthDispatchRequestIncludesExcludedAuthIDs(t *testing.T) {
 
 func TestAuthDispatchRequestIncludesEmptyExcludedAuthIDs(t *testing.T) {
 	excludedAuthIDs := []string{}
-	req := newAuthDispatchRequest("gpt-5.4", "", nil, 2, "", &excludedAuthIDs, "")
+	req := newAuthDispatchRequest("gpt-5.4", "", "", nil, 2, "", &excludedAuthIDs, "")
 	if req.Count != 1 {
 		t.Fatalf("new retry-contract count = %d, want 1 for legacy Home compatibility", req.Count)
 	}
@@ -116,7 +149,7 @@ func TestAuthDispatchRequestIncludesEmptyExcludedAuthIDs(t *testing.T) {
 
 func TestAuthDispatchRequestIncludesPinnedAuthID(t *testing.T) {
 	excludedAuthIDs := []string{}
-	req := newAuthDispatchRequest("gpt-5.4", "", nil, 2, "", &excludedAuthIDs, " auth-pinned ")
+	req := newAuthDispatchRequest("gpt-5.4", "", "", nil, 2, "", &excludedAuthIDs, " auth-pinned ")
 
 	raw, errMarshal := json.Marshal(&req)
 	if errMarshal != nil {
@@ -133,7 +166,7 @@ func TestAuthDispatchRequestIncludesPinnedAuthID(t *testing.T) {
 
 func TestAuthDispatchRequestDistinguishesLegacyAndRetryRoundProtocol(t *testing.T) {
 	excludedAuthIDs := []string{"auth-a"}
-	legacy := newAuthDispatchRequest("gpt-5.4", "", nil, 3, "", &excludedAuthIDs, "")
+	legacy := newAuthDispatchRequest("gpt-5.4", "", "", nil, 3, "", &excludedAuthIDs, "")
 	legacyRaw, errMarshal := json.Marshal(&legacy)
 	if errMarshal != nil {
 		t.Fatalf("marshal legacy auth dispatch request: %v", errMarshal)
@@ -146,7 +179,7 @@ func TestAuthDispatchRequestDistinguishesLegacyAndRetryRoundProtocol(t *testing.
 		t.Fatalf("legacy request unexpectedly included retry_round: %#v", legacyPayload["retry_round"])
 	}
 
-	initial := newAuthDispatchRequestWithRetryRound("gpt-5.4", "", nil, 3, "", 0, &excludedAuthIDs, "")
+	initial := newAuthDispatchRequestWithRetryRound("gpt-5.4", "", "", nil, 3, "", 0, &excludedAuthIDs, "")
 	initialRaw, errMarshal := json.Marshal(&initial)
 	if errMarshal != nil {
 		t.Fatalf("marshal initial auth dispatch request: %v", errMarshal)
@@ -162,7 +195,7 @@ func TestAuthDispatchRequestDistinguishesLegacyAndRetryRoundProtocol(t *testing.
 		t.Fatalf("initial retry-contract count = %d, want 1", got)
 	}
 
-	additional := newAuthDispatchRequestWithRetryRound("gpt-5.4", "", nil, 3, "", 2, &excludedAuthIDs, "")
+	additional := newAuthDispatchRequestWithRetryRound("gpt-5.4", "", "", nil, 3, "", 2, &excludedAuthIDs, "")
 	additionalRaw, errMarshal := json.Marshal(&additional)
 	if errMarshal != nil {
 		t.Fatalf("marshal additional auth dispatch request: %v", errMarshal)
@@ -176,6 +209,92 @@ func TestAuthDispatchRequestDistinguishesLegacyAndRetryRoundProtocol(t *testing.
 	}
 	if got := additionalPayload["excluded_auth_ids"].([]any); len(got) != 1 || got[0] != "auth-a" {
 		t.Fatalf("excluded_auth_ids = %#v, want [auth-a]", additionalPayload["excluded_auth_ids"])
+	}
+}
+
+func TestAuthDispatchRequestIncludesParentSessionID(t *testing.T) {
+	req := newAuthDispatchRequest("gpt-5.4", "slot:pi-sub1", "slot:pi-main", nil, 1, "", nil, "")
+	if req.SessionID != "slot:pi-sub1" {
+		t.Fatalf("session_id = %q, want slot:pi-sub1", req.SessionID)
+	}
+	if req.ParentSessionID != "slot:pi-main" {
+		t.Fatalf("parent_session_id = %q, want slot:pi-main", req.ParentSessionID)
+	}
+
+	raw, errMarshal := json.Marshal(&req)
+	if errMarshal != nil {
+		t.Fatalf("marshal auth dispatch request: %v", errMarshal)
+	}
+	var payload map[string]any
+	if errUnmarshal := json.Unmarshal(raw, &payload); errUnmarshal != nil {
+		t.Fatalf("unmarshal auth dispatch request: %v", errUnmarshal)
+	}
+	if got := payload["session_id"]; got != "slot:pi-sub1" {
+		t.Fatalf("session_id = %#v, want slot:pi-sub1", got)
+	}
+	if got := payload["parent_session_id"]; got != "slot:pi-main" {
+		t.Fatalf("parent_session_id = %#v, want slot:pi-main", got)
+	}
+}
+
+func TestAuthDispatchRequestIncludesNodeKind(t *testing.T) {
+	headers := http.Header{"X-Node-Kind": []string{"compaction"}}
+	req := newAuthDispatchRequest("gpt-5.4", "lcp:v1:child", "lcp:v1:parent", headers, 1, "", nil, "")
+	if req.NodeKind != "compaction" {
+		t.Fatalf("node_kind = %q, want compaction", req.NodeKind)
+	}
+
+	raw, errMarshal := json.Marshal(&req)
+	if errMarshal != nil {
+		t.Fatalf("marshal auth dispatch request: %v", errMarshal)
+	}
+	var payload map[string]any
+	if errUnmarshal := json.Unmarshal(raw, &payload); errUnmarshal != nil {
+		t.Fatalf("unmarshal auth dispatch request: %v", errUnmarshal)
+	}
+	if got := payload["node_kind"]; got != "compaction" {
+		t.Fatalf("payload node_kind = %#v, want compaction", got)
+	}
+}
+
+func TestAuthDispatchRequestIncludesSessionAliases(t *testing.T) {
+	ctx := WithSessionAliases(context.Background(), []string{" session:casc-C ", "session:sess-S", "session:casc-C", "agy:casc-C", ""})
+	if got := SessionAliasesFromContext(ctx); !reflect.DeepEqual(got, []string{" session:casc-C ", "session:sess-S", "session:casc-C", "agy:casc-C", ""}) {
+		t.Fatalf("SessionAliasesFromContext() = %#v", got)
+	}
+
+	req := newAuthDispatchRequest("gemini-pro-orchestrator", "session:sess-S", "", nil, 1, "", nil, "")
+	req.SessionAliases = normalizeDispatchSessionAliases(SessionAliasesFromContext(ctx), req.SessionID, req.ParentSessionID)
+	wantAliases := []string{"session:casc-C", "agy:casc-C"}
+	if !reflect.DeepEqual(req.SessionAliases, wantAliases) {
+		t.Fatalf("SessionAliases = %#v, want %#v", req.SessionAliases, wantAliases)
+	}
+
+	raw, errMarshal := json.Marshal(&req)
+	if errMarshal != nil {
+		t.Fatalf("marshal auth dispatch request: %v", errMarshal)
+	}
+	var payload map[string]any
+	if errUnmarshal := json.Unmarshal(raw, &payload); errUnmarshal != nil {
+		t.Fatalf("unmarshal auth dispatch request: %v", errUnmarshal)
+	}
+	gotRaw, ok := payload["session_aliases"].([]any)
+	if !ok || len(gotRaw) != 2 || gotRaw[0] != "session:casc-C" || gotRaw[1] != "agy:casc-C" {
+		t.Fatalf("payload session_aliases = %#v, want %#v", payload["session_aliases"], wantAliases)
+	}
+
+	// Backward compatibility: requests without aliases must omit session_aliases.
+	plainReq := newAuthDispatchRequest("gemini-pro-orchestrator", "session:sess-S", "", nil, 1, "", nil, "")
+	plainRaw, errPlain := json.Marshal(&plainReq)
+	if errPlain != nil {
+		t.Fatalf("marshal plain auth dispatch request: %v", errPlain)
+	}
+	var plainPayload map[string]any
+	if errUnmarshal := json.Unmarshal(plainRaw, &plainPayload); errUnmarshal != nil {
+		t.Fatalf("unmarshal plain auth dispatch request: %v", errUnmarshal)
+	}
+	if _, exists := plainPayload["session_aliases"]; exists {
+		t.Fatalf("plain payload unexpectedly included session_aliases: %#v", plainPayload["session_aliases"])
 	}
 }
 
@@ -432,7 +551,7 @@ func TestNewLifetimePreservesClusterFailoverState(t *testing.T) {
 }
 
 func TestEnsureClientsWaitsForPreviousTargetClose(t *testing.T) {
-	client := New(config.HomeConfig{Enabled: true, Host: "next.example.com", Port: 8327})
+	client := New(config.HomeConfig{Enabled: true, Host: "127.0.0.1", Port: 8327})
 	closing := make(chan struct{})
 	client.closing = closing
 	done := make(chan error, 1)
@@ -1003,6 +1122,133 @@ func TestProcessPluginSyncCommandCancellationInterruptsTLSHandshake(t *testing.T
 	}
 }
 
+func newHomeTestCertificate(t *testing.T) tls.Certificate {
+	t.Helper()
+	key, errKey := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if errKey != nil {
+		t.Fatalf("generate test key: %v", errKey)
+	}
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "127.0.0.1"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		IsCA:         true,
+	}
+	der, errCreate := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	if errCreate != nil {
+		t.Fatalf("create test certificate: %v", errCreate)
+	}
+	leaf, errParse := x509.ParseCertificate(der)
+	if errParse != nil {
+		t.Fatalf("parse test certificate: %v", errParse)
+	}
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key, Leaf: leaf}
+}
+
+func TestProcessPluginSyncCommandCancellationUnderTLSBackpressure(t *testing.T) {
+	cert := newHomeTestCertificate(t)
+	serverTLS := &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		MinVersion:   tls.VersionTLS12,
+	}
+	rawListener, errListen := net.Listen("tcp", "127.0.0.1:0")
+	if errListen != nil {
+		t.Fatalf("listen: %v", errListen)
+	}
+	defer func() { _ = rawListener.Close() }()
+
+	listener := tls.NewListener(rawListener, serverTLS)
+	defer func() { _ = listener.Close() }()
+
+	requestReceived := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	safeRelease := func() {
+		releaseOnce.Do(func() { close(release) })
+	}
+	defer safeRelease()
+
+	serverDone := make(chan error, 1)
+
+	go func() {
+		conn, errAccept := listener.Accept()
+		if errAccept != nil {
+			serverDone <- errAccept
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		reader := bufio.NewReader(conn)
+		_, errRead := readRedisCommand(reader)
+		if errRead != nil {
+			serverDone <- errRead
+			return
+		}
+		close(requestReceived)
+		<-release
+		serverDone <- nil
+	}()
+
+	client := New(config.HomeConfig{Enabled: true, Host: "127.0.0.1", Port: 1, DisableClusterDiscovery: true})
+	options := &redis.Options{
+		Addr:                  rawListener.Addr().String(),
+		TLSConfig:             &tls.Config{MinVersion: tls.VersionTLS12, InsecureSkipVerify: true}, //nolint:gosec -- test server with self-signed certificate.
+		DialTimeout:           time.Second,
+		ReadTimeout:           homePluginSyncOperationTimeout,
+		WriteTimeout:          homeRedisTestOperationTimeout,
+		MaxRetries:            -1,
+		ContextTimeoutEnabled: true,
+	}
+	options.Dialer = client.trackedRedisDialer(redis.NewDialer(options))
+	client.cmdOptions = cloneRedisOptions(options)
+	client.cmd = redis.NewClient(options)
+	client.sub = redis.NewClient(cloneRedisOptions(options))
+	t.Cleanup(func() { client.Close() })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		select {
+		case <-requestReceived:
+			cancel()
+		case errServer := <-serverDone:
+			// Push error back so post-test assertion can inspect it.
+			serverDone <- errServer
+			cancel()
+		}
+	}()
+
+	startedAt := time.Now()
+	_, errSync := client.GetPluginSync(ctx, pluginstore.PluginSyncRequest{})
+	safeRelease()
+
+	select {
+	case errServer := <-serverDone:
+		if errServer != nil {
+			t.Fatalf("server error: %v", errServer)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for server goroutine to exit")
+	}
+
+	if !errors.Is(errSync, context.Canceled) {
+		t.Fatalf("GetPluginSync() error = %v, want context.Canceled", errSync)
+	}
+	if elapsed := time.Since(startedAt); elapsed > time.Second {
+		t.Fatalf("TLS backpressure cancellation took %s, want < 1s", elapsed)
+	}
+
+	client.mu.Lock()
+	remaining := len(client.connections)
+	client.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("tracked connection count = %d, want 0 after cancellation", remaining)
+	}
+}
+
 func TestGetPluginTasksRetainsBaseTimeout(t *testing.T) {
 	client, _ := newRedisCommandTestClient(t, func(args []string) string {
 		if len(args) >= 2 && args[1] == redisKeyPluginTasks {
@@ -1208,6 +1454,7 @@ func newRedisCommandTestClient(t *testing.T, handler func([]string) string) (*Cl
 		Port:                    port,
 		DisableClusterDiscovery: true,
 	})
+	client.testOperationTimeout = homeRedisTestOperationTimeout
 	options := &redis.Options{
 		Addr:                  listener.Addr().String(),
 		Protocol:              2,
@@ -1220,6 +1467,7 @@ func newRedisCommandTestClient(t *testing.T, handler func([]string) string) (*Cl
 	}
 	client.cmdOptions = cloneRedisOptions(options)
 	client.cmd = redis.NewClient(options)
+	client.sub = redis.NewClient(cloneRedisOptions(options))
 	t.Cleanup(func() {
 		client.Close()
 	})
@@ -1363,15 +1611,16 @@ func readRedisCommand(reader *bufio.Reader) ([]string, error) {
 }
 
 func TestModelsRequestSerializationCarriesCredentials(t *testing.T) {
-	req := modelsRequest{
-		Type:    "models",
-		Headers: headersToLowerMap(http.Header{"Authorization": {"Bearer test-key"}}),
-		Query:   queryToLowerMap(url.Values{"key": {"gemini-key"}}),
-	}
-
-	raw, err := json.Marshal(&req)
+	client, _ := newRedisCommandTestClient(t, func(args []string) string {
+		if len(args) == 2 && strings.EqualFold(args[0], "GET") {
+			return fmt.Sprintf("$%d\r\n%s\r\n", len(args[1]), args[1])
+		}
+		return "-ERR unexpected command\r\n"
+	})
+	raw, err := client.GetModels(t.Context(), http.Header{"Authorization": {"Bearer test-key"}},
+		url.Values{"key": {"gemini-key"}, "client_version": {"pi", "cpa"}})
 	if err != nil {
-		t.Fatalf("marshal models request: %v", err)
+		t.Fatalf("get models: %v", err)
 	}
 
 	var payload map[string]any
@@ -1394,6 +1643,9 @@ func TestModelsRequestSerializationCarriesCredentials(t *testing.T) {
 	}
 	if query["key"] != "gemini-key" {
 		t.Fatalf("query.key = %v, want gemini-key", query["key"])
+	}
+	if query["client_version"] != "pi" {
+		t.Fatalf("query.client_version = %v, want pi", query["client_version"])
 	}
 }
 
@@ -1610,8 +1862,10 @@ func TestRunConfigSubscriberLifetimeRejectsInvalidSubscriptionACK(t *testing.T) 
 				switch {
 				case len(args) >= 1 && strings.EqualFold(args[0], "HELLO"):
 					return "%6\r\n$6\r\nserver\r\n$5\r\nredis\r\n$5\r\nproto\r\n:3\r\n$2\r\nid\r\n:1\r\n$4\r\nmode\r\n$10\r\nstandalone\r\n$4\r\nrole\r\n$6\r\nmaster\r\n$7\r\nmodules\r\n*0\r\n"
+				case len(args) >= 2 && strings.EqualFold(args[0], "CLUSTER") && strings.EqualFold(args[1], "NODES"):
+					return "-ERR unknown command 'CLUSTER'\r\n"
 				case len(args) >= 2 && strings.EqualFold(args[0], "GET") && args[1] == redisKeyConfig:
-					return "$16\r\nhost: 127.0.0.1\r\n"
+					return "$15\r\nhost: 127.0.0.1\r\n"
 				case len(args) >= 2 && strings.EqualFold(args[0], "SUBSCRIBE") && args[1] == redisChannelConfig:
 					return ack
 				default:
@@ -2146,10 +2400,14 @@ func TestRunConfigSubscriberLifetimeRebuildsFreshCommandPoolBeforeReady(t *testi
 			return "+OK\r\n"
 		}
 	})
+	// Test the probe/ready ordering without racing a short heartbeat expiry.
+	client.testOperationTimeout = homeRedisOperationTimeout
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
 	var bootstrap *redis.Client
 	var freshCommandClient *redis.Client
-	ready := make(chan struct{}, 1)
-	errRun := client.RunConfigSubscriberLifetime(context.Background(), func([]byte) error {
+	var probedBeforeReady bool
+	errRun := client.RunConfigSubscriberLifetime(ctx, func([]byte) error {
 		client.mu.Lock()
 		bootstrap = client.cmd
 		client.mu.Unlock()
@@ -2158,20 +2416,16 @@ func TestRunConfigSubscriberLifetimeRebuildsFreshCommandPoolBeforeReady(t *testi
 		client.mu.Lock()
 		freshCommandClient = client.cmd
 		client.mu.Unlock()
-		ready <- struct{}{}
+		probedBeforeReady = findRedisCommand(commands.All(), "PING") != nil
+		cancel()
 	})
-	if errRun == nil {
-		t.Fatal("RunConfigSubscriberLifetime() error = nil after heartbeat loss")
-	}
-	select {
-	case <-ready:
-	default:
-		t.Fatalf("RunConfigSubscriberLifetime() did not invoke onReady: %v", errRun)
+	if !errors.Is(errRun, context.Canceled) {
+		t.Fatalf("subscriber did not stop on readiness: %v", errRun)
 	}
 	if bootstrap == nil || freshCommandClient == nil || freshCommandClient == bootstrap {
 		t.Fatalf("command pools bootstrap=%p fresh=%p, want distinct non-nil pools", bootstrap, freshCommandClient)
 	}
-	if got := findRedisCommand(commands.All(), "PING"); got == nil {
+	if !probedBeforeReady {
 		t.Fatalf("commands = %#v, want fresh command PING before onReady", commands.All())
 	}
 }
@@ -2229,6 +2483,30 @@ func TestRunConfigSubscriberLifetimePreservesTakeoverWhenFreshCommandProbeFails(
 	}
 }
 
+func TestDefaultProductionClientTimeouts(t *testing.T) {
+	client := New(config.HomeConfig{Enabled: true, Host: "127.0.0.1", Port: 6379})
+	if client.testOperationTimeout != 0 {
+		t.Fatalf("default testOperationTimeout = %v, want 0", client.testOperationTimeout)
+	}
+	options, err := client.redisOptionsLocked("127.0.0.1:6379")
+	if err != nil {
+		t.Fatalf("redisOptionsLocked() error = %v", err)
+	}
+	if options.DialTimeout != homeRedisOperationTimeout {
+		t.Fatalf("DialTimeout = %v, want %v", options.DialTimeout, homeRedisOperationTimeout)
+	}
+	if options.ReadTimeout != homeRedisOperationTimeout {
+		t.Fatalf("ReadTimeout = %v, want %v", options.ReadTimeout, homeRedisOperationTimeout)
+	}
+	if options.WriteTimeout != homeRedisOperationTimeout {
+		t.Fatalf("WriteTimeout = %v, want %v", options.WriteTimeout, homeRedisOperationTimeout)
+	}
+	_, timeout := client.subscriptionParameters()
+	if timeout != 3*time.Second {
+		t.Fatalf("subscriptionParameters timeout = %v, want 3s", timeout)
+	}
+}
+
 func findRedisCommand(commands [][]string, commandName string) []string {
 	for _, command := range commands {
 		if len(command) > 0 && strings.EqualFold(command[0], commandName) {
@@ -2236,4 +2514,45 @@ func findRedisCommand(commands [][]string, commandName string) []string {
 		}
 	}
 	return nil
+}
+
+func TestReadRESPBulkBoundsAndOverflowProtection(t *testing.T) {
+	for _, tc := range []struct {
+		wire        string
+		wantErr     string
+		overflows32 bool
+	}{
+		{wire: "$9223372036854775806\r\n", wantErr: "too large", overflows32: true},
+		{wire: "$9223372036854775807\r\n", wantErr: "too large", overflows32: true},
+		{wire: "$2147483647\r\n", wantErr: "too large"},
+		{wire: "$2147483648\r\n", wantErr: "too large", overflows32: true},
+		{wire: "$" + strconv.Itoa(maxHomeCertificateRESPBulkLen+1) + "\r\n", wantErr: "too large"},
+		{wire: "$-1\r\n", wantErr: "returned nil"},
+		{wire: "$-2\r\n", wantErr: "invalid bulk length"},
+		{wire: "$2\r\nokXX", wantErr: "invalid terminator"},
+		{wire: "$" + strings.Repeat("9", maxHomeCertificateRESPLineLen+4096), wantErr: "line is too long"},
+	} {
+		_, errRead := readRESPBulk(bufio.NewReader(strings.NewReader(tc.wire)))
+		if errRead == nil {
+			t.Fatalf("readRESPBulk(%q) succeeded, want error %q", tc.wire[:min(len(tc.wire), 32)], tc.wantErr)
+		}
+		if errors.Is(errRead, io.EOF) || errors.Is(errRead, io.ErrUnexpectedEOF) {
+			t.Fatalf("readRESPBulk(%q) returned EOF %v, want %q", tc.wire[:min(len(tc.wire), 32)], errRead, tc.wantErr)
+		}
+		wantErr := tc.wantErr
+		if strconv.IntSize == 32 && tc.overflows32 {
+			wantErr = "value out of range"
+		}
+		if !strings.Contains(errRead.Error(), wantErr) {
+			t.Fatalf("readRESPBulk(%q) error = %v, want %q", tc.wire[:min(len(tc.wire), 32)], errRead, wantErr)
+		}
+	}
+
+	got, errValid := readRESPBulk(bufio.NewReader(strings.NewReader("$2\r\nok\r\n")))
+	if errValid != nil {
+		t.Fatalf("readRESPBulk(valid) error = %v", errValid)
+	}
+	if string(got) != "ok" {
+		t.Fatalf("readRESPBulk(valid) = %q, want %q", string(got), "ok")
+	}
 }
